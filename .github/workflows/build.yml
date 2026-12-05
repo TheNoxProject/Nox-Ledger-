@@ -1,1 +1,111 @@
+name: Build Nox Ledger APK
 
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "**.zip"
+      - ".github/workflows/build.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Check signing setup
+        env:
+          KS_PASS: ${{ secrets.KS_PASS }}
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          if [ -n "$KS_PASS" ] && [ -n "$KEYSTORE_B64" ]; then exit 0; fi
+          if [ -n "$KS_PASS$KEYSTORE_B64" ]; then
+            echo "::error::Only one signing secret is set. Add both KS_PASS and KEYSTORE_B64."; exit 1
+          fi
+          if [ "$PRIVATE" != "true" ]; then
+            echo "::error::No signing secrets yet. Make this repo private for the first run, so the new key is not downloadable by others."; exit 1
+          fi
+
+      - name: Unpack source
+        run: |
+          shopt -s nullglob
+          zips=(nox-ledger*.zip)
+          if [ ${#zips[@]} -ne 1 ]; then
+            echo "::error::Keep exactly one nox-ledger*.zip in the repo root (found ${#zips[@]})."; exit 1
+          fi
+          mkdir "$RUNNER_TEMP/src"
+          unzip -q "${zips[0]}" -d "$RUNNER_TEMP/src"
+          config=$(find "$RUNNER_TEMP/src" -maxdepth 3 -name capacitor.config.json | head -n 1)
+          if [ -z "$config" ]; then echo "::error::capacitor.config.json not found in the zip."; exit 1; fi
+          echo "APP_DIR=$(dirname "$config")" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Install, test and build web files
+        run: |
+          cd "$APP_DIR"
+          bun install --frozen-lockfile
+          bun run test
+          bun run build:android
+          npx cap sync android
+
+      - name: Build release APK
+        env:
+          VERSION_CODE: ${{ github.run_number }}
+        run: |
+          cd "$APP_DIR/android"
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Sign APK
+        env:
+          KS_PASS: ${{ secrets.KS_PASS }}
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+        run: |
+          ks="$RUNNER_TEMP/nox.keystore"
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$ks"
+          else
+            KS_PASS=$(openssl rand -hex 24)
+            echo "::add-mask::$KS_PASS"
+            export KS_PASS
+            keytool -genkeypair -storetype PKCS12 -keystore "$ks" -alias nox -keyalg RSA -keysize 2048 \
+              -validity 10000 -storepass "$KS_PASS" -keypass "$KS_PASS" -dname "CN=Priyam Rai, O=TheNoxProject"
+            mkdir "$RUNNER_TEMP/secrets"
+            printf '%s' "$KS_PASS" > "$RUNNER_TEMP/secrets/KS_PASS.txt"
+            base64 -w0 "$ks" > "$RUNNER_TEMP/secrets/KEYSTORE_B64.txt"
+          fi
+          tools="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)"
+          mkdir "$RUNNER_TEMP/apk"
+          "$tools/zipalign" -f -p 4 "$APP_DIR/android/app/build/outputs/apk/release/app-release-unsigned.apk" "$RUNNER_TEMP/aligned.apk"
+          "$tools/apksigner" sign --ks "$ks" --ks-key-alias nox --ks-pass env:KS_PASS --key-pass env:KS_PASS \
+            --out "$RUNNER_TEMP/apk/NoxLedger-${{ github.run_number }}.apk" "$RUNNER_TEMP/aligned.apk"
+          "$tools/apksigner" verify "$RUNNER_TEMP/apk/NoxLedger-${{ github.run_number }}.apk"
+          rm "$ks"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: NoxLedger-APK
+          path: ${{ runner.temp }}/apk/*.apk
+          if-no-files-found: error
+
+      - name: Upload new signing secrets (first run only)
+        uses: actions/upload-artifact@v6
+        with:
+          name: SECRETS-TO-COPY
+          path: ${{ runner.temp }}/secrets/*.txt
+          if-no-files-found: ignore
+          retention-days: 1
